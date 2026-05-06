@@ -12,13 +12,13 @@ function makeSupabase() {
   );
 }
 
-// 규칙 기반 점수 계산 (최대 99점)
-// 지역=50, 직종=40, 경력=9 → 모든 조합이 유일한 값을 가져 역산 가능
+// 규칙 기반 점수 계산 (최대 6점)
+// 지역=3, 직종=2, 경력=1
 function computeScore(senior: Senior, job: Job): number {
   let score = 0;
-  if (senior.region === job.region) score += 50;         // 지역 일치
-  if (senior.desired_job === job.job_type) score += 40;  // 직종 일치
-  if (senior.career_years >= job.required_career) score += 9; // 경력 충족
+  if (senior.region === job.region) score += 3;                  // 지역 일치
+  if (senior.desired_job === job.job_type) score += 2;           // 직종 일치
+  if (senior.career_years >= job.required_career) score += 1;   // 경력 충족
   return score;
 }
 
@@ -50,12 +50,11 @@ export async function registerSenior(formData: FormData) {
 
   if (jobsError || !jobs) throw new Error("일자리 데이터를 불러올 수 없습니다.");
 
-  // 매칭 점수 계산 후 score > 0인 것만 저장 (상위 5개)
+  // 매칭 점수 계산 후 score > 0인 것 전부 저장 (앱 레이어 재계산)
   const scoredMatches = jobs
     .map((job) => ({ job_id: job.id, score: computeScore(senior, job) }))
     .filter((m) => m.score > 0)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 5);
+    .sort((a, b) => b.score - a.score);
 
   if (scoredMatches.length > 0) {
     await supabase.from("matches").insert(
@@ -74,7 +73,7 @@ export async function registerSenior(formData: FormData) {
 export type MatchWithJob = {
   id: string;
   score: number;
-  status: "pending" | "assigned";
+  status: "pending" | "assigned" | "done";
   job: Pick<Job, "title" | "region" | "job_type">;
 };
 
@@ -90,12 +89,19 @@ export async function getRecommendations(seniorId: string): Promise<MatchWithJob
   return data as unknown as MatchWithJob[];
 }
 
-export type SeniorWithBestMatch = {
+export type AdminSeniorRow = {
   senior: Senior;
-  bestMatch: { id: string; score: number; job_title: string } | null;
+  bestScore: number;
+  bestMatchId: string | null;
+  status: "unmatched" | "pending" | "assigned";
 };
 
-export async function getAdminStats() {
+export async function getAdminStats(): Promise<{
+  unmatched: AdminSeniorRow[];
+  pending: AdminSeniorRow[];
+  assigned: AdminSeniorRow[];
+  all: AdminSeniorRow[];
+}> {
   const supabase = makeSupabase();
 
   // 전체 시니어
@@ -104,41 +110,59 @@ export async function getAdminStats() {
     .select("*")
     .order("created_at", { ascending: false });
 
-  // 전체 매칭 (job 이름 포함)
+  // 전체 매칭
   const { data: allMatches } = await supabase
     .from("matches")
-    .select("id, senior_id, score, status, job:jobs(title)");
+    .select("id, senior_id, score, status");
 
   const seniors: Senior[] = allSeniors ?? [];
   const matches = allMatches ?? [];
 
+  // senior_id별 매칭 그룹화
   const matchBySenior = new Map<string, typeof matches>();
   for (const m of matches) {
     if (!matchBySenior.has(m.senior_id)) matchBySenior.set(m.senior_id, []);
     matchBySenior.get(m.senior_id)!.push(m);
   }
 
-  const unmatched: Senior[] = [];
-  const pending: Array<{ senior: Senior; match: (typeof matches)[0] }> = [];
-  const assigned: Array<{ senior: Senior; match: (typeof matches)[0] }> = [];
-
-  for (const senior of seniors) {
+  const rows: AdminSeniorRow[] = seniors.map((senior) => {
     const seniorMatches = matchBySenior.get(senior.id) ?? [];
-    if (seniorMatches.length === 0) {
-      unmatched.push(senior);
-    } else {
-      const assignedMatch = seniorMatches.find((m) => m.status === "assigned");
-      if (assignedMatch) {
-        assigned.push({ senior, match: assignedMatch });
-      } else {
-        // pending 중 최고 점수
-        const best = seniorMatches.sort((a, b) => b.score - a.score)[0];
-        pending.push({ senior, match: best });
-      }
-    }
-  }
+    const positiveMatches = seniorMatches.filter((m) => m.score > 0);
 
-  return { unmatched, pending, assigned };
+    if (positiveMatches.length === 0) {
+      return { senior, bestScore: 0, bestMatchId: null, status: "unmatched" };
+    }
+
+    // 배정 완료(assigned/done) 여부 확인
+    const assignedMatch = positiveMatches.find(
+      (m) => m.status === "assigned" || m.status === "done"
+    );
+    if (assignedMatch) {
+      const best = positiveMatches.sort((a, b) => b.score - a.score)[0];
+      return {
+        senior,
+        bestScore: best.score,
+        bestMatchId: best.id,
+        status: "assigned",
+      };
+    }
+
+    // pending 중 최고 점수
+    const sorted = positiveMatches.sort((a, b) => b.score - a.score);
+    return {
+      senior,
+      bestScore: sorted[0].score,
+      bestMatchId: sorted[0].id,
+      status: "pending",
+    };
+  });
+
+  return {
+    all: rows,
+    unmatched: rows.filter((r) => r.status === "unmatched"),
+    pending: rows.filter((r) => r.status === "pending"),
+    assigned: rows.filter((r) => r.status === "assigned"),
+  };
 }
 
 export async function assignMatch(matchId: string) {
@@ -181,7 +205,7 @@ export async function createJob(formData: FormData) {
 
   if (error || !newJob) throw new Error("일자리 등록에 실패했습니다.");
 
-  // 기존 시니어 전원과 새 일자리를 매칭
+  // 앱 레이어 재계산: 기존 시니어 전원 × 새 일자리 (score > 0 전부 저장)
   const { data: allSeniors } = await supabase.from("seniors").select("*");
   if (allSeniors && allSeniors.length > 0) {
     const newMatches = (allSeniors as Senior[])
