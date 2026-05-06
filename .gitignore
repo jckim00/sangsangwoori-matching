@@ -48,3 +48,5 @@ screenshot-*.png
 
 # claude code
 .claude/
+
+.vercel
